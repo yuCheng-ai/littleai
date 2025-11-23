@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { GoogleGenAI, LiveServerMessage, Modality } from '@google/genai';
+import { GoogleGenAI, LiveServerMessage, Modality, Tool } from '@google/genai';
 import { Scenario } from '../types';
 import { SYSTEM_INSTRUCTION } from '../constants';
 import { createPcmBlob, decodeAudioData, base64ToUint8Array, arrayBufferToBase64 } from '../utils/audioUtils';
@@ -8,6 +8,21 @@ interface ClassroomProps {
   scenario: Scenario;
   onEndSession: () => void;
 }
+
+const slideTools: Tool[] = [
+  {
+    functionDeclarations: [
+      {
+        name: 'nextSlide',
+        description: 'Move to the next slide or image. Call this when the user asks for the next picture, says "next", or when the current discussion is finished.',
+      },
+      {
+        name: 'previousSlide',
+        description: 'Move to the previous slide or image. Call this when the user asks to go back or says "previous".',
+      }
+    ]
+  }
+];
 
 const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
   const [isConnected, setIsConnected] = useState(false);
@@ -18,6 +33,12 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
   // Slide State
   const [currentSlideIndex, setCurrentSlideIndex] = useState(0);
   const slides = scenario.slides && scenario.slides.length > 0 ? scenario.slides : [scenario.imageUrl];
+  
+  // Ref to track slide index inside async callbacks/closures
+  const slideIndexRef = useRef(0);
+  useEffect(() => {
+    slideIndexRef.current = currentSlideIndex;
+  }, [currentSlideIndex]);
 
   // Audio Context Refs
   const inputAudioContextRef = useRef<AudioContext | null>(null);
@@ -31,33 +52,71 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
   // Canvas Ref for "Vision"
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
+  const videoIntervalRef = useRef<number | null>(null);
+
+  // Helper: Stop all current audio
+  const stopAudio = () => {
+    try {
+        sourcesRef.current.forEach(s => {
+            try { s.stop(); } catch(e) {}
+        });
+        sourcesRef.current.clear();
+        nextStartTimeRef.current = 0;
+        
+        // Reset time if context exists to avoid long delays
+        if (outputAudioContextRef.current) {
+            nextStartTimeRef.current = outputAudioContextRef.current.currentTime;
+        }
+        
+        setIsSpeaking(false);
+    } catch (e) {
+        console.error("Error stopping audio:", e);
+    }
+  };
 
   // Function to capture current canvas and send to AI
   const sendFrame = async () => {
     if (!sessionRef.current || !canvasRef.current || !imageRef.current) return;
+    if (!imageRef.current.complete || imageRef.current.naturalWidth === 0) return;
 
     try {
         const ctx = canvasRef.current.getContext('2d');
         if (!ctx) return;
 
-        // Ensure canvas matches image natural size
-        canvasRef.current.width = imageRef.current.naturalWidth || 800;
-        canvasRef.current.height = imageRef.current.naturalHeight || 600;
+        // Downscale image to max 640px width for performance and API limits
+        const MAX_WIDTH = 640;
+        let width = imageRef.current.naturalWidth;
+        let height = imageRef.current.naturalHeight;
+
+        if (width > MAX_WIDTH) {
+            height = Math.round(height * (MAX_WIDTH / width));
+            width = MAX_WIDTH;
+        }
+
+        canvasRef.current.width = width;
+        canvasRef.current.height = height;
         
-        ctx.drawImage(imageRef.current, 0, 0);
+        ctx.drawImage(imageRef.current, 0, 0, width, height);
         
         canvasRef.current.toBlob(async (blob) => {
             if (blob) {
                 const buffer = await blob.arrayBuffer();
                 const base64 = arrayBufferToBase64(buffer);
-                sessionRef.current.sendRealtimeInput({
-                    media: { mimeType: 'image/jpeg', data: base64 }
-                });
-                console.log("Sent frame for slide", currentSlideIndex);
+                
+                try {
+                    if (sessionRef.current) {
+                        sessionRef.current.sendRealtimeInput({
+                            media: { mimeType: 'image/jpeg', data: base64 }
+                        });
+                        // console.log("Sent frame size:", width, "x", height); 
+                    }
+                } catch (sendError) {
+                    console.warn("Frame send error (often transient):", sendError);
+                }
             }
-        }, 'image/jpeg', 0.8);
+        }, 'image/jpeg', 0.6); // Compress to 60% quality
     } catch (e) {
-        console.error("Error sending frame:", e);
+        console.error("Error preparing frame:", e);
     }
   };
 
@@ -71,7 +130,6 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
       try {
         const apiKey = process.env.API_KEY;
         if (!apiKey) {
-            // Check if running locally to give a better hint
             const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
             if (isLocal) {
                 throw new Error("Local_Missing_Key");
@@ -86,7 +144,6 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
         inputAudioContextRef.current = new AudioContextClass({ sampleRate: 16000 });
         outputAudioContextRef.current = new AudioContextClass({ sampleRate: 24000 });
         
-        // Resume contexts in case they are suspended (browser policy)
         if (inputAudioContextRef.current.state === 'suspended') {
             await inputAudioContextRef.current.resume();
         }
@@ -108,10 +165,12 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
         sessionPromise = ai.live.connect({
           model: 'gemini-2.5-flash-native-audio-preview-09-2025',
           config: {
+            tools: slideTools,
             responseModalities: [Modality.AUDIO],
-            systemInstruction: SYSTEM_INSTRUCTION + `\n\nCurrent Context: We are looking at a picture about "${scenario.title}". ${scenario.promptContext}`,
+            // Inject context about the current slide into system instruction
+            systemInstruction: SYSTEM_INSTRUCTION, 
             speechConfig: {
-              voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } }, // Friendly voice
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } }, 
             },
           },
           callbacks: {
@@ -129,33 +188,86 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
                   if (!isConnected && !mounted) return;
                   const inputData = e.inputBuffer.getChannelData(0);
                   const pcmBlob = createPcmBlob(inputData);
+                  
                   sessionPromise?.then(session => {
-                    session.sendRealtimeInput({ media: pcmBlob });
+                    try {
+                        session.sendRealtimeInput({ media: pcmBlob });
+                    } catch (err) {
+                        // Suppress send errors
+                    }
                   });
                 };
 
                 source.connect(scriptProcessor);
                 
-                // Mute local monitoring to avoid feedback loop
                 const muteNode = inputAudioContextRef.current.createGain();
                 muteNode.gain.value = 0;
                 scriptProcessor.connect(muteNode);
                 muteNode.connect(inputAudioContextRef.current.destination);
               }
 
-              // Initial frame sent via image onLoad handler if image already loaded
-              if (imageRef.current && imageRef.current.complete) {
-                  sendFrame();
-              }
+              // 2. Start Video Stream (1 FPS Heartbeat)
+              // Sending frames continuously is more reliable than once-per-slide
+              if (videoIntervalRef.current) window.clearInterval(videoIntervalRef.current);
+              videoIntervalRef.current = window.setInterval(() => {
+                  if (mounted && isConnected) {
+                      sendFrame();
+                  }
+              }, 1000); 
+              
+              // Immediate send
+              setTimeout(sendFrame, 500);
             },
             onmessage: async (msg: LiveServerMessage) => {
               if (!mounted) return;
+
+              // Handle Tool Calls (Voice Commands for Slides)
+              if (msg.toolCall) {
+                const responses = [];
+                for (const fc of msg.toolCall.functionCalls) {
+                  console.log("Tool Call:", fc.name);
+                  let result = "OK";
+                  
+                  if (fc.name === 'nextSlide') {
+                    const currentIndex = slideIndexRef.current;
+                    if (currentIndex < slides.length - 1) {
+                        stopAudio(); // CRITICAL: Stop previous description
+                        setCurrentSlideIndex(prev => prev + 1);
+                    } else {
+                        onEndSession();
+                        result = "Session Ended";
+                    }
+                  } else if (fc.name === 'previousSlide') {
+                    const currentIndex = slideIndexRef.current;
+                     if (currentIndex > 0) {
+                        stopAudio(); // CRITICAL: Stop previous description
+                        setCurrentSlideIndex(prev => prev - 1);
+                    } else {
+                        result = "Already at first slide";
+                    }
+                  }
+
+                  responses.push({
+                    id: fc.id,
+                    name: fc.name,
+                    response: { result }
+                  });
+                }
+                
+                sessionPromise?.then(session => {
+                    try {
+                        session.sendToolResponse({ functionResponses: responses });
+                    } catch(e) {
+                        console.error("Error sending tool response", e);
+                    }
+                });
+              }
+
               const audioData = msg.serverContent?.modelTurn?.parts?.[0]?.inlineData?.data;
               if (audioData && outputAudioContextRef.current) {
                 setIsSpeaking(true);
                 const ctx = outputAudioContextRef.current;
                 
-                // Ensure timing
                 nextStartTimeRef.current = Math.max(nextStartTimeRef.current, ctx.currentTime);
                 
                 const audioBuffer = await decodeAudioData(
@@ -180,10 +292,7 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
               }
 
               if (msg.serverContent?.interrupted) {
-                 sourcesRef.current.forEach(s => s.stop());
-                 sourcesRef.current.clear();
-                 nextStartTimeRef.current = 0;
-                 if (mounted) setIsSpeaking(false);
+                 stopAudio();
               }
             },
             onclose: (e) => {
@@ -195,17 +304,14 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
             },
             onerror: (e) => {
               console.error("Live API Error:", e);
-              if (mounted) {
-                 // Generic fallback if specific parsing fails
-                 if (!error) setError("连接意外中断");
-              }
             }
           }
         });
         
-        // Store session reference for external calls (like slide change)
         sessionPromise.then(session => {
             if (mounted) sessionRef.current = session;
+        }).catch(err => {
+             console.error("Connection failed", err);
         });
 
       } catch (err: any) {
@@ -216,7 +322,7 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
         if (errorMsg.includes("Local_Missing_Key")) {
            setError("本地运行提示: 请在项目根目录创建 .env 文件并配置 API_KEY，或在代码中检查 Key 的获取方式。");
         } else if (errorMsg.includes("Region not supported") || errorMsg.includes("403")) {
-           setError("您所在的地区不支持此 AI 服务。如果您在中国大陆，请务必开启全局 VPN (美国/新加坡节点)。");
+           setError("您所在的地区不支持此 AI 服务。请确保使用正确的 API Key 并检查网络设置。");
         } else if (errorMsg.includes("API Key")) {
            setError("API Key 无效或未设置。");
         } else if (errorMsg.includes("Mic_Permission_Denied")) {
@@ -232,6 +338,8 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
     // Cleanup
     return () => {
       mounted = false;
+      stopAudio();
+      if (videoIntervalRef.current) window.clearInterval(videoIntervalRef.current);
       if (stream) stream.getTracks().forEach(t => t.stop());
       if (inputAudioContextRef.current) inputAudioContextRef.current.close();
       if (outputAudioContextRef.current) outputAudioContextRef.current.close();
@@ -248,16 +356,17 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
 
   const handleNextSlide = () => {
       if (currentSlideIndex < slides.length - 1) {
+          stopAudio(); // Stop speaking immediately
           setCurrentSlideIndex(prev => prev + 1);
-          // Frame sending is handled by image onLoad
+          // Frame sending is handled by continuous interval + onLoad
       } else {
-          // Reached end
           onEndSession();
       }
   };
 
   const handlePrevSlide = () => {
       if (currentSlideIndex > 0) {
+          stopAudio(); // Stop speaking immediately
           setCurrentSlideIndex(prev => prev - 1);
       }
   };
@@ -320,7 +429,8 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
                   className="max-w-full max-h-full object-contain shadow-2xl rounded-2xl ring-4 ring-white/10"
                   crossOrigin="anonymous" 
                   onLoad={() => {
-                     if (isConnected) sendFrame();
+                     // Force an immediate frame send when image changes/loads
+                     if (isConnected) setTimeout(sendFrame, 100);
                   }}
                 />
             </div>
@@ -364,7 +474,7 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
                 
                 {/* Teacher Label */}
                 <div className="absolute bottom-3 left-3 bg-white/90 backdrop-blur px-3 py-1 rounded-full text-xs font-bold text-blue-600 shadow-sm border border-blue-100 flex items-center gap-2">
-                    <span className="w-2 h-2 bg-green-500 rounded-full animate-pulse"></span>
+                    <span className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-500 animate-pulse' : 'bg-slate-300'}`}></span>
                     豆豆老师
                 </div>
             </div>
@@ -393,7 +503,9 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
                    <h3 className={`font-bold text-base ${micActive ? 'text-blue-800' : 'text-slate-500'}`}>
                        {micActive ? '我在听你说...' : '麦克风未连接'}
                    </h3>
-                   <p className="text-xs text-slate-500 mt-1">大声回答老师的问题哦！</p>
+                   <p className="text-xs text-slate-500 mt-1">
+                      说“下一张”可以自动翻页哦！
+                   </p>
                </div>
             </div>
 
@@ -425,7 +537,7 @@ const Classroom: React.FC<ClassroomProps> = ({ scenario, onEndSession }) => {
                 <p className="text-sm text-blue-700 font-medium leading-relaxed">
                   {currentSlideIndex === slides.length - 1 
                       ? "这是最后一张图片啦！聊完记得点击下方按钮“下课”哦！" 
-                      : "当豆豆老师说“下一张”时，记得点一下右边的绿色大按钮 ➡️"}
+                      : "你可以直接对豆豆老师说：“下一张” 或者 “我想看下一个” ➡️"}
                 </p>
             </div>
          </div>

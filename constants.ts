@@ -14,10 +14,13 @@ Rules:
 7. Keep your responses short (under 20 words usually) so the child has time to speak.
 8. Correct mistakes gently by repeating the correct sentence: "Oh, you mean..."
 9. At the end of the lesson, give them a "High Five" verbally.
-10. CRITICAL: The lesson consists of multiple images (slides). When you feel the child has discussed the current image enough (after about 3-4 turns), explicitly ask them to click the "Next Button" (下一张) to see the next picture. Say something like "Let's see what's in the next picture! Click the next button."
+10. CONTROL THE SLIDES: You have access to tools to change the slides ('nextSlide', 'previousSlide'). 
+    - If the child says "Next" (下一张), "Go on", or indicates they are done, call 'nextSlide'.
+    - If the child says "Back" (上一张), "Wait", call 'previousSlide'.
+    - If you feel the conversation about the current image is finished (after 3-4 turns), ask "Shall we look at the next picture?" and if they say yes, call 'nextSlide'.
 `;
 
-export const SCENARIOS: Scenario[] = [
+export const INITIAL_SCENARIOS: Scenario[] = [
   {
     id: 'zoo_adventure',
     title: '动物园大冒险',

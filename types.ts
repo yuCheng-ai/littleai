@@ -12,7 +12,8 @@ export interface Scenario {
 export enum AppState {
   HOME = 'HOME',
   CLASSROOM = 'CLASSROOM',
-  SUMMARY = 'SUMMARY'
+  SUMMARY = 'SUMMARY',
+  ADMIN = 'ADMIN'
 }
 
 export interface AudioVisualizerProps {
