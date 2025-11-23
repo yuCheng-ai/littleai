@@ -1,0 +1,7 @@
+{
+  "name": "Little Orator AI",
+  "description": "An AI-powered oral expression companion for children, replacing traditional online classes with interactive storytelling.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}
